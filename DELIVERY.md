@@ -1,4 +1,4 @@
-# 交付说明：展馆在场人数峰值核查页
+# 交付说明：展馆在场人数峰值核查页（含录像逐分钟人数核对）
 
 交付日期：2026-12-08
 工作目录：`/workspace`
@@ -7,6 +7,23 @@ SQLite（标准库 `sqlite3`）、Gunicorn 23.0.0；前端为服务端渲染 Jin
 自包含 SVG（无 CDN/无前端构建，离线可用）。
 
 ---
+
+## 0. 本次新增：录像组逐分钟人数曲线核对
+
+在原有峰值核查（已保留全部 72 项断言并通过）之上，按值班员新需求新增：
+
+1. **场次页上传录像 CSV**（`分钟号,人数`，第 0..T 分钟每分钟一条、非负整数、开场为 0）；
+2. 整条曲线与全场抄表 + 人工点数**相容**时，给出一组可行的逐分钟
+   进、出闸**累计读数**（整数、不递减、命中全部抄表锚点、差减基线恰为录像人数）；
+3. 对不上时用现场资料定位**从开场逐分钟纳入录像人数后首次无解的分钟**（二分前缀可行性），
+   标记**待重查**并附负环冲突链，供录像组返查；
+4. 每场只留存**最近一份格式合格**的曲线（`video_curves` 表，session 唯一）；
+   格式不合格（缺分钟/重复/负数/非整数/开场非 0）一律 409，不替换留存曲线；
+5. 抄表或人工点**更正生效后在同一事务内自动复核**留存曲线；更正被退回（整事务回滚）时
+   继续沿用已生效资料的判断；
+6. **峰值仍只按现场抄表与人工点数计算**，录像仅做相容性核对，不参与 Pmin/Pmax。
+
+新增 40 项端到端断言（交付核查由 72 项增至 **112 项全部通过**），详见第 4 节。
 
 ## 1. 任务要求与落实对照
 
@@ -24,7 +41,14 @@ SQLite（标准库 `sqlite3`）、Gunicorn 23.0.0；前端为服务端渲染 Jin
 | 新数据无解时提示冲突，保留原数据和结论 | 所有变更/上传先在内存构造候选并 `solve`；冲突返回 409 JSON 或 flash+302；**不执行任何写库**；页面始终展示最近一次成功结论快照（`verifications` 表）。交付脚本对此有断言 |
 | Docker Compose 启动 | `Dockerfile`（python:3.12-slim + gunicorn + HEALTHCHECK + 入口播种）、`docker-compose.yml`（命名卷持久化 `/data`、8000 端口、健康检查）、`entrypoint.sh`（幂等 `python -m app.seed` 后启动 gunicorn） |
 | 附一份可在网页核查峰值的样例 | `sample/in_readings.csv`、`sample/out_readings.csv`、`sample/manual_counts.csv`；容器首启/`python -m app.seed` 自动入库并核查，打开 `http://localhost:8000` 即见 110/220 与两条曲线 |
-| 交付前对照改动试跑峰值核查和冲突更正 | `tests/delivery_check.py`（72 项断言，`bash scripts/run_delivery_check.sh`）；另用真实 gunicorn + curl 做了 HTTP 闭环，见第 4 节 |
+| 交付前对照改动试跑峰值核查和冲突更正 | `tests/delivery_check.py`（112 项断言，`bash scripts/run_delivery_check.sh`）；另用真实 gunicorn + curl 做了 HTTP 闭环，见第 4 节 |
+| 场次页上传录像分钟号、人数 CSV，开场到结束每分钟一条、非负整数 | `app/csvio.py::parse_video_csv` + `app/solver.py::validate_video_curve`（每分钟一条、不重不漏、非负、开场为 0）；`POST /sessions/<id>/video`，模板 `video_card.html` |
+| 相容时列一组可行的逐分钟进、出闸累计读数 | `check_video_curve` 在录像等式约束图上取 BF 整数势函数构造见证，断言非负/不递减/命中抄表锚点/差减基线等于录像人数后返回 `feasible_in/out`，页面明细表展示 |
+| 对不上时用全场抄表和人工点数找首次无解分钟供返查 | 前缀可行性二分最小无解分钟 `k*` + SPFA 负环中文诊断；状态 `pending_recheck`（待重查），页面高亮首解分钟与冲突链 |
+| 每场留存最近一份格式合格曲线，不符标待重查 | `video_curves` 表 `session_id UNIQUE` + upsert 覆盖；格式不合格 409 不写库；状态 `ok`/`pending_recheck` |
+| 现场资料更正生效后按新资料重新判断；退回时沿用已生效资料 | `reevaluate_stored_video` 在 verify/读数/人工点成功事务内复核；冲突分支整事务 rollback，留存判断不变（有自动化断言） |
+| 峰值仍按现场抄表和人工点数计算 | 录像仅加入相容性核对路径，`solve()` 签名与 Pmin/Pmax 逻辑零改动；测试断言峰值不引用录像 |
+| Docker Compose 启动并在网页试跑 | `Dockerfile`/`docker-compose.yml`/`entrypoint.sh` 无需改动即承载新表（`CREATE TABLE IF NOT EXISTS` 自动建表）；沙箱无 Docker，用容器同款 gunicorn 入口实测 HTTP 闭环 |
 | 写清实现内容、实测结果和未完成项 | 本文件 + `README.md` |
 
 ---
@@ -95,6 +119,53 @@ SQLite（标准库 `sqlite3`）、Gunicorn 23.0.0；前端为服务端渲染 Jin
   `GUNICORN_WORKERS`，命名卷 `venue-peak-check-data:/data`，`restart: unless-stopped`。
 - `.dockerignore` 排除 `.git/`、`data/`、`*.db`、`__pycache__`、测试与文档等。
 
+### 2.4 录像曲线核对（本次新增）
+
+**求解层 `app/solver.py`**
+
+- `validate_video_curve(points, T)`：把 CSV 解析点校验为第 0..T 分钟每分钟一条的
+  非负整数曲线（不重不漏、开场为 0），不合格抛 `ConflictError`（中文原因）。
+- `check_video_curve(in, out, manuals, video_points)`：
+  - 先复用 `validate_dataset` 校验现场资料；
+  - 在现场约束图（单调、非负、抄表定点、人工点等式）上为每分钟追加录像等式
+    `N_t = video[t]` 的双向边 `B_t→A_t(w=n)`、`A_t→B_t(w=−n)`；
+  - Bellman–Ford 判整图可行性：**无负环即相容**，用 BF 整数势函数构造见证——
+    `A_t = pot[A_t] − pot[Z]` 加回进闸开场基线、`B_t` 同理，得到一组计数器原值口径的
+    逐分钟进、出闸累计读数；返回前断言：非负、两路不递减、开场等于基线、
+    差减基线逐分钟等于录像人数、每个抄表分钟与原始读数精确一致；
+  - 有负环时利用“前缀可行性对分钟单调”（k 前缀可行 ⇒ 更短前缀必可行），
+    **二分最小无解前缀**得到首次无解分钟 `k*`（仅 O(log T) 次 BF），
+    再对该前缀跑 SPFA 前驱链提取负环，输出录像/抄表/人工点冲突链中文说明。
+- 返回 `VideoCheckResult(status, T, video, first_bad_minute, feasible_in, feasible_out, reasons)`，
+  状态取值 `ok` / `conflict`（求解层），持久化时映射为库内 `ok` / `pending_recheck`。
+
+**数据层 `app/db.py`**
+
+- 新表 `video_curves`：`session_id UNIQUE`（每场一份）、`video` JSON、
+  `status CHECK(ok/pending_recheck)`、`first_bad_minute`、`feasible_in/out` JSON、
+  `reasons` JSON、创建/更新时间；`upsert_video_curve` 用 `ON CONFLICT(session_id) DO UPDATE`
+  保证“留存最近一份格式合格曲线”。
+- `list_sessions` 增加 `video_status` 列供导航使用。
+
+**路由层 `app/routes.py`**
+
+- `POST /sessions/<id>/video`（multipart，字段 `video_file`）：
+  CSV 词法错误（`CsvFormatError`）或语义不合格（`validate_video_curve`）→ 409/flash，
+  **不写库**；合格则核对并 upsert 留存，JSON 返回完整视图，表单走 PRG 到 `#video`。
+- `reevaluate_stored_video(...)`：在 `verify`、读数更正、人工点增/改/删**成功提交前**
+  的同一事务内调用，按新现场资料重判并覆盖留存结论；这些接口的冲突分支先 `rollback`，
+  天然保证“更正被退回时录像判断不变”。
+- `GET /api/sessions/<id>/video` 查询；`GET /api/sessions/<id>/result` 内嵌 `video` 字段。
+
+**展示层**
+
+- 新模板 `app/templates/video_card.html`（在峰值卡片与数据管理区之间）：
+  上传表单、绿色“核对相容”/琥珀色“待重查”徽章、首次无解分钟与冲突链、
+  录像曲线 SVG（`charts.render_curve_svg` 复用）、相容时逐分钟可行累计读数 `<details>` 表。
+- `app/static/app.css` 新增 `.video-*` 样式，响应式随原有栅格折叠。
+- 随附样例 `sample/video_curve.csv`（121 条，由样例现场资料的最低峰值见证曲线生成，
+  已断言相容），供网页一键试跑。
+
 ---
 
 ## 3. 样例与预期核查结论
@@ -141,26 +212,33 @@ SQLite（标准库 `sqlite3`）、Gunicorn 23.0.0；前端为服务端渲染 Jin
 ### 4.1 自动化交付核查
 
 命令：`python3 tests/delivery_check.py`（脚本自建临时 SQLite 与 Flask 测试客户端，
-覆盖渲染、API、冲突拒绝、更正、人工点增改删与合并、上传、T=0 边界、404）。
+覆盖渲染、API、冲突拒绝、更正、人工点增改删与合并、上传、T=0 边界、404，
+以及录像曲线的格式校验/相容见证/首解分钟/更正联动全链路）。
 
 最终结果（本机 Python 3.11.2，Flask 3.1.1）：
 
 ```
-== 临时数据库: /tmp/venue-delivery-atwh0sxk/venue.db
-[PASS] ...（共 72 项）
-== 交付核查：72/72 项通过；临时目录 /tmp/venue-delivery-atwh0sxk
+== 交付核查：112/112 项通过
 全部通过 ✅
-real  0m0.865s   user 0m0.576s
+real  0m1.5s
 ```
 
-72 项包括：样例播种；`/` 302 跳转会话页；页面 200、含两个峰值标题、
-恰好 2 个 `<svg>`、含 `110`/`220`、人工菱形标记、全部编辑表单字段；
-`/healthz`；核查 API 峰值与曲线长度/整数/非负/人工点命中；
-冲突更正全链路（409、原因文本、**未写库**、结论快照不增加、PRG+flash 转义文本）；
-可行更正与独立 `solve()` 结果逐值一致并落库；人工点冲突/可行/修改/删除/
-跨分钟合并回归；无解上传拒绝且会话数仍为 1、原结论保持；坏 CSV 中文报错；
-合法上传 201 且新页含 2 张 SVG；T=0 空场会话上传与页面 SVG 渲染；
-未知会话 404（HTML 与 JSON）。
+原 72 项断言全部保留且通过；新增 40 项录像断言，关键项包括：
+
+- 密集 T=4 会话（每分钟抄表，N 被锚点锁定）相容录像：状态 `ok`，
+  见证进/出读数与抄表逐点相等、差减基线恰为录像人数、整数且不递减；
+- 页面渲染第 3 张 SVG、绿色“核对相容”徽章与逐分钟见证表；
+- 缺分钟/开场非 0/负数/非整数四类格式错误均 409，且**留存曲线不被替换**；
+- 录像 N[3]=9 与锚点 N[3]=2 冲突 → `pending_recheck`、**首次无解分钟=3**、
+  不返回见证读数、原因点名第 3 分钟录像/抄表约束、页面显示首解分钟；
+- 递减读数更正被 409 退回后，录像状态与首解分钟保持不变；
+- 读数更正生效（进闸 114/115→121/121）后同一事务自动复核，录像转 `ok`
+  且新见证命中新锚点；峰值仍只由现场资料计算；
+- 越界人工点 409 退回不改判断；相容人工点增/删后录像复核仍正确；
+- 样例会话（T=120）上传最低峰值见证曲线相容（121 个见证点，结束读数 1480/5420 命中）；
+  篡改第 40 分钟为 900 → 待重查并给出首解分钟；每场仅留存一份（覆盖语义）；
+- 表单上传走 PRG + flash；`GET /api/sessions/<id>/video` 200、未知会话 404、
+  结果 API 内嵌 `video` 字段。
 
 ### 4.2 求解器正确性与性能（独立原型脚本，已删除临时脚本，结论如下）
 
@@ -188,18 +266,34 @@ VENUE_DB=/tmp/venue-live.db python3 -m gunicorn --bind 127.0.0.1:8000 \
 curl 实测：
 
 - `GET /healthz` → 200 `{"ok":true,"service":"venue-peak-check"}`；
-- `GET /` → 302 `/sessions/1`；`GET /sessions/1` → 200，85,607 字节，页面含 2 个 `<svg>`；
-- `GET /api/sessions/1/result` → peaks `110 220`，曲线长度 121/121；
+- `GET /` → 302 `/sessions/1`；`GET /sessions/1` → 200，页面含 3 个 `<svg>`
+  （峰值两条 + 录像一条）；
+- `GET /api/sessions/1/result` → peaks `110 220`，曲线长度 121/121，内嵌 `video` 字段；
 - `POST /sessions/1/manuals?format=json` `{"minute":75,"count":500}` → **HTTP 409**，
   原因含“可达人数区间为 [0, 220]”；
 - `POST /sessions/1/verify?format=json` → 200 `peaks 110 220`；
 - 运行中再做读数更正 1120→1150→恢复 1120、冲突人工点 9999（409）、
   可行点 (60,80) 新增（200）与删除（200）闭环；
-- 访问日志状态码统计：`200×9、302×1、409×2`（409 均为预期冲突）；
-  Gunicorn 错误日志无 traceback。
+- **录像曲线 HTTP 闭环（本次新增，实测）**：
+  - `POST /sessions/1/video` 上传随附 `sample/video_curve.csv`（121 条）→
+    `status=ok`、`first_bad=null`、见证读数长度 121，`feasible_in[120]=1480`、
+    `feasible_out[120]=5420` 命中结束抄表；
+  - 页面含“核对相容”徽章与“可行进闸累计读数”明细表；
+  - 上传篡改曲线（第 40 分钟改为 900）→ `status=pending_recheck`、
+    **首次无解分钟=50**，原因文案点名该分钟前缀无解；
+  - 上传缺第 7 分钟的曲线 → **HTTP 409**，中文“每分钟一条…缺分钟 7”，
+    再查 `GET /api/sessions/1/video` 留存仍为上一份待重查曲线（未被替换）；
+  - 新建稀疏 T=4 会话上传 `N=[0,0,0,0,5]`（与结束锚点 N(4)=1 冲突）→
+    待重查、首解分钟=4；`POST /sessions/2/readings` 把出闸结束读数 9→5（生效）→
+    同事务复核后录像自动转 `ok`，见证 `fout=[0,5,5,5,5]`、`fin=[100,105,105,105,110]`；
+  - 随后提交 out=100 的无解更正 → **409 退回**，录像判断保持 `ok`、`fout[4]=5` 不变；
+  - 人工点 (4,5) 新增（200）与删除（200）后录像均自动复核，状态正确；
+  - 表单（非 JSON）上传 → 302 重定向到 `/sessions/2#video`，带 cookie GET 后
+    页面分别出现 `flash-success/核对通过` 与 `flash-conflict/待重查/首次无解分钟`；
+  - 全程 Gunicorn 错误日志 **0 条 traceback/error**。
 
-静态资源：`GET /static/app.css` → 200，11,442 字节，`text/css`。
-`docker-compose.yml` 已用 PyYAML 解析通过；`entrypoint.sh` 通过 `sh -n` 语法检查；
+静态资源：`GET /static/app.css` → 200，`text/css`。
+`docker-compose.yml` 已通过结构断言（沙箱无 PyYAML）；`entrypoint.sh` 通过 `sh -n` 语法检查；
 所有 Python 文件 `py_compile` 通过。
 
 ---
@@ -219,7 +313,13 @@ curl 实测：
 4. **SVG 刻度步长在 T=0 全零曲线时除零**：`_nice_step` 对极小 `raw_max=1`
    可能返回整数截断后的 0，导致页面渲染 500；已改为从正整数友好步长序列
    `(1,2,5,10,20,25,50,…)` 中选择，并为 T=0/大数值增加了 SVG 良构性与
-   上传页面回归断言（当前 72/72）。
+   上传页面回归断言。
+5. **录像功能落地过程中的两处落盘/映射问题（本次新增，均已修复并回归）**：
+   - 一次编辑把 `solve()` 返回行落盘成 `peak_max_minutes=peak_max_min,`（变量名截断），
+     运行期 NameError；已改回并以 `py_compile` + 全量 112 项测试回归；
+   - 录像状态在求解层为 `ok/conflict`、库内 CHECK 约束为 `ok/pending_recheck`，
+     初版直接写入触发 `IntegrityError`；已在 `db.upsert_video_curve` 边界做显式映射，
+     模板判定同步改为 `pending_recheck`，并补页面徽章/首解分钟断言。
 
 ---
 
@@ -247,7 +347,11 @@ curl 实测：
    当前模型不接受无锚点尾部（会得到无界上界）。
 7. 曲线图为每条极值各给一条**见证**曲线，未对曲线做平滑/最贴近实际流量的二次优化；
    极值本身是严格最优的，见证曲线仅需合法。页面提供逐分钟明细表供值班员核对。
-8. 未提交 git commit（用户未要求）；所有交付文件在 `/workspace` 工作区，
+8. 录像核对每场只留存**最近一份**格式合格曲线（覆盖语义，无历史版本列表）；
+   相容时给出的逐分钟进/出闸累计读数是一组合法见证（同一录像曲线可能对应多组补全，
+   页面不枚举全部）。首解分钟按“前缀约束图无解”的严格定义给出，在缺少中间抄表锚点的
+   分钟段，无解可能直到下一个锚点分钟才显现（属约束系统的真实性质，文档与提示语已说明）。
+9. 未提交 git commit（用户未要求）；所有交付文件在 `/workspace` 工作区，
    `data/venue.db`、`__pycache__/` 已被 `.gitignore` 排除。
 
 ---
@@ -255,20 +359,23 @@ curl 实测：
 ## 7. 复现实验步骤（一键）
 
 ```bash
-# A. 自动化交付核查（约 1 秒，临时库）
+# A. 自动化交付核查（约 1.5 秒，临时库；112 项）
 cd /workspace && bash scripts/run_delivery_check.sh
 
 # B. 本地起网页看样例
 pip install -r requirements.txt          # 已在用户站点安装时可跳过
 python -m app.seed
 python -m app                            # http://localhost:8000
+# 打开样例会话，在“录像组逐分钟人数曲线核对”卡片选择 sample/video_curve.csv 上传
 
 # C. 容器方式（在有 Docker 的机器上）
 docker compose up --build                # http://localhost:8000
-# 预期：页首两张卡片显示 Pmin=110（蓝）/ Pmax=220（红）与两条 SVG 曲线
+# 预期：页首两张卡片显示 Pmin=110（蓝）/ Pmax=220（红）与两条 SVG 曲线；
+#       录像卡片上传 sample/video_curve.csv 后显示绿色“核对相容”与逐分钟累计读数
 
-# D. 手工冲突更正冒烟
-curl -s localhost:8000/api/sessions/1/result | python3 -m json.tool
-curl -s -X POST 'localhost:8000/sessions/1/manuals?format=json' \
-  -H 'Content-Type: application/json' -d '{"minute":75,"count":500}' -i | head -20
+# D. 手工录像核对/更正联动冒烟
+curl -s -X POST localhost:8000/sessions/1/video?format=json \
+  -F "video_file=@sample/video_curve.csv;type=text/csv" | python3 -m json.tool
+# 随后更正任一读数（可行值），GET /api/sessions/1/video 观察 status 自动刷新
+```
 ```

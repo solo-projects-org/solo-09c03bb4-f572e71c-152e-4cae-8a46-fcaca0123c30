@@ -73,6 +73,36 @@ def parse_manual_csv(raw: bytes | str) -> list[ManualPoint]:
     return points
 
 
+def parse_video_csv(raw: bytes | str) -> list[ManualPoint]:
+    """解析录像组逐分钟人数 CSV（两列：分钟号,人数）。
+
+    词法/结构错误（非整数、列数不足、无数据行等）抛 CsvFormatError；
+    语义规则（分钟须覆盖第 0..T、非负、开场为 0）由 solver.validate_video_curve
+    结合本场结束分钟 T 校验。
+    """
+    if isinstance(raw, bytes):
+        text = raw.decode("utf-8-sig")
+    else:
+        text = raw
+    reader = csv.reader(io.StringIO(text))
+    points: list[ManualPoint] = []
+    for lineno, row in enumerate(reader, start=1):
+        if not row or all((c or "").strip() == "" for c in row):
+            continue  # 跳过空行
+        if len(row) < 2:
+            raise CsvFormatError(
+                f"录像曲线 CSV 第 {lineno} 行只有 {len(row)} 列，应为「分钟号,人数」两列"
+            )
+        if lineno == 1 and not _looks_like_int(row[0]):
+            continue
+        minute = _parse_int(row[0], "分钟号", lineno)
+        count = _parse_int(row[1], "录像人数", lineno)
+        points.append(ManualPoint(minute=minute, count=count))
+    if not points:
+        raise CsvFormatError("录像曲线 CSV 没有可解析的数据行（需要「分钟号,人数」）")
+    return points
+
+
 def read_readings_file(path: str | Path, gate_name: str) -> list[Reading]:
     return parse_readings_csv(Path(path).read_bytes(), gate_name)
 

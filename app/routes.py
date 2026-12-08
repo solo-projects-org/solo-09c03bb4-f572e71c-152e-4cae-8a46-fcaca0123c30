@@ -27,8 +27,15 @@ from flask import (
 
 from . import db as dbmod
 from .charts import render_curve_svg
-from .csvio import CsvFormatError, parse_readings_csv
-from .solver import ConflictError, ManualPoint, Reading, solve
+from .csvio import CsvFormatError, parse_readings_csv, parse_video_csv
+from .solver import (
+    ConflictError,
+    ManualPoint,
+    Reading,
+    check_video_curve,
+    solve,
+    validate_video_curve,
+)
 
 bp = Blueprint("venue", __name__)
 
@@ -222,6 +229,80 @@ def minute_table_rows(view: dict | None, manuals: list[ManualPoint]) -> list[dic
     ]
 
 
+def build_video_view(vrow) -> dict | None:
+    """把留存的录像曲线行整理为模板/API 视图（含 SVG 与逐分钟见证表）。"""
+    if vrow is None:
+        return None
+
+    def loads(col: str, default):
+        try:
+            return json.loads(vrow[col])
+        except (TypeError, ValueError):
+            return default
+
+    video = loads("video", []) or []
+    feasible_in = loads("feasible_in", None)
+    feasible_out = loads("feasible_out", None)
+    T = vrow["T"]
+    view = {
+        "id": vrow["id"],
+        "created_at": vrow["created_at"],
+        "updated_at": vrow["updated_at"],
+        "status": vrow["status"],
+        "T": T,
+        "video": video,
+        "first_bad_minute": vrow["first_bad_minute"],
+        "feasible_in": feasible_in,
+        "feasible_out": feasible_out,
+        "reasons": loads("reasons", []) or [],
+        "svg_video": "",
+    }
+    if video:
+        if vrow["status"] == "ok":
+            title = "录像人数曲线（与现场资料相容）"
+            color = "#15803d"
+        else:
+            title = (f"录像人数曲线（待重查：第 {vrow['first_bad_minute']} "
+                     f"分钟末首次无解）")
+            color = "#d97706"
+        view["svg_video"] = render_curve_svg(
+            video, title=title, color=color,
+            manuals=[], peak_minutes=[],
+        )
+    return view
+
+
+def video_feasible_rows(view: dict | None) -> list[dict]:
+    """相容时逐分钟「录像人数 + 可行进/出闸累计读数」对照表。"""
+    if not view or view["status"] != "ok" or not view["feasible_in"]:
+        return []
+    return [
+        {
+            "minute": t,
+            "video": view["video"][t] if t < len(view["video"]) else "",
+            "in_reading": view["feasible_in"][t],
+            "out_reading": view["feasible_out"][t],
+        }
+        for t in range(view["T"] + 1)
+    ]
+
+
+def reevaluate_stored_video(conn, sid: int, in_rows, out_rows, manuals) -> dict | None:
+    """现场资料（抄表/人工点）更正生效后，按新资料重新判断留存的录像曲线。
+
+    更正被退回（候选无解）时整事务回滚，不会走到这里，因此已生效资料始终
+    与留存曲线的判断保持一致。无留存曲线时返回 None；否则返回最新视图字典。
+    """
+    vrow = dbmod.get_video_curve(conn, sid)
+    if vrow is None:
+        return None
+    video = json.loads(vrow["video"])
+    points = [ManualPoint(minute=t, count=n) for t, n in enumerate(video)]
+    check = check_video_curve(in_rows, out_rows, manuals, points)
+    dbmod.upsert_video_curve(conn, sid, check)
+    return build_video_view(dbmod.get_video_curve(conn, sid))
+
+
 def input_hash(in_rows, out_rows, manuals) -> str:
     payload = json.dumps(
         {
@@ -301,6 +382,7 @@ def session_detail(sid: int):
         (sid,),
     ).fetchone()
     last_ok = build_verification_view(last_ok_row, manuals)
+    video_view = build_video_view(dbmod.get_video_curve(conn, sid))
 
     return render_template(
         "session.html",
@@ -311,6 +393,8 @@ def session_detail(sid: int):
         latest=latest,
         last_ok=last_ok,
         table_rows=minute_table_rows(last_ok or latest, manuals),
+        video=video_view,
+        video_rows=video_feasible_rows(video_view),
         max_minute=180,
     )
 
@@ -389,6 +473,7 @@ def verify_session(sid: int):
     try:
         result = solve(in_rows, out_rows, manuals)
         store_result(conn, sid, result, in_rows, out_rows, manuals)
+        reevaluate_stored_video(conn, sid, in_rows, out_rows, manuals)
         conn.commit()
     except ConflictError as exc:
         return conflict_response(exc, "venue.session_detail", sid=sid)
@@ -423,6 +508,8 @@ def update_readings(sid: int):
             conn, sid, "out", {r.minute: r.value for r in candidate["out"]}
         )
         store_result(conn, sid, result, candidate["in"], candidate["out"], manuals)
+        # 读数更正生效：按新资料重新判断留存的录像曲线
+        reevaluate_stored_video(conn, sid, candidate["in"], candidate["out"], manuals)
         conn.commit()
     except ConflictError as exc:
         conn.rollback()
@@ -450,6 +537,8 @@ def add_manual(sid: int):
         result = solve(in_rows, out_rows, candidate)
         dbmod.upsert_manual(conn, sid, override.minute, override.count)
         store_result(conn, sid, result, in_rows, out_rows, candidate)
+        # 人工点更正生效：按新资料重新判断留存的录像曲线
+        reevaluate_stored_video(conn, sid, in_rows, out_rows, candidate)
         conn.commit()
     except ConflictError as exc:
         conn.rollback()
@@ -476,6 +565,7 @@ def update_manual(mid: int):
         conn.execute("DELETE FROM manual_counts WHERE id=? AND minute<>?",
                     (mid, override.minute))
         store_result(conn, sid, result, in_rows, out_rows, candidate)
+        reevaluate_stored_video(conn, sid, in_rows, out_rows, candidate)
         conn.commit()
     except ConflictError as exc:
         conn.rollback()
@@ -500,12 +590,64 @@ def delete_manual(mid: int):
         result = solve(in_rows, out_rows, manuals)
         dbmod.delete_manual(conn, mid)
         store_result(conn, sid, result, in_rows, out_rows, manuals)
+        reevaluate_stored_video(conn, sid, in_rows, out_rows, manuals)
         conn.commit()
     except ConflictError as exc:
         conn.rollback()
         return conflict_response(exc, "venue.session_detail", sid=sid)
     msg = "人工点数已删除并重新核查。"
     return success_json_or_redirect(result, sid, msg, anchor="manuals")
+
+
+# ---------------------------------------------------------------------------
+# 录像逐分钟人数曲线：上传核对 / 查询
+# ---------------------------------------------------------------------------
+
+@bp.post("/sessions/<int:sid>/video")
+def upload_video(sid: int):
+    """上传录像组逐分钟人数 CSV（分钟号,人数；第 0..T 分钟每分钟一条）。
+
+    格式不合格（CSV 词法错误 / 分钟不连续 / 人数为负 / 开场非 0 等）一律拒绝，
+    不替换该场已留存的曲线；格式合格则作为“最近一份”留存，并按当前已生效的
+    全场抄表与人工点数核对：相容给出一组可行逐分钟累计读数，对不上标待重查
+    并给出首次无解分钟。峰值仍只由现场抄表与人工点数计算，不受录像影响。
+    """
+    conn = dbmod.get_conn()
+    if dbmod.get_session(conn, sid) is None:
+        abort(404)
+    in_rows, out_rows = readings_from_db(conn, sid)
+    manuals = manual_points_from_rows(dbmod.get_manuals(conn, sid))
+    T = max((r.minute for r in in_rows), default=0)
+
+    video_file = request.files.get("video_file")
+    if video_file is None or not video_file.filename:
+        exc = ConflictError(["请选择录像逐分钟人数 CSV 文件（两列：分钟号,人数）"])
+        return conflict_response(exc, "venue.session_detail", sid=sid)
+    try:
+        points = parse_video_csv(video_file.read())
+        # 先做格式/语义校验：不合格不写库、不替换已留存曲线
+        validate_video_curve(points, T)
+        check = check_video_curve(in_rows, out_rows, manuals, points)
+    except CsvFormatError as exc:
+        return conflict_response(ConflictError([str(exc)]),
+                                 "venue.session_detail", sid=sid)
+    except ConflictError as exc:
+        return conflict_response(exc, "venue.session_detail", sid=sid)
+
+    dbmod.upsert_video_curve(conn, sid, check)
+    conn.commit()
+    view = build_video_view(dbmod.get_video_curve(conn, sid))
+
+    if check.status == "ok":
+        msg = (f"录像曲线已留存并核对通过：与全场抄表、人工点数相容，"
+               f"已给出一组可行的逐分钟进、出闸累计读数（共 {T + 1} 分钟）。")
+    else:
+        msg = (f"录像曲线已留存，但与现场资料对不上：逐分钟纳入后首次无解的是"
+               f"第 {check.first_bad_minute} 分钟末，已标记为待重查，请录像组返查该分钟前后。")
+    flash(msg, "success" if check.status == "ok" else "conflict")
+    if wants_json():
+        return jsonify({"ok": True, "session_id": sid, "video": _public_view(view)})
+    return redirect(url_for("venue.session_detail", sid=sid, _anchor="video"))
 
 
 # ---------------------------------------------------------------------------
@@ -526,12 +668,23 @@ def api_result(sid: int):
         (sid,),
     ).fetchone()
     last_ok = build_verification_view(last_ok_row, manuals)
+    video_view = build_video_view(dbmod.get_video_curve(conn, sid))
     return jsonify({
         "ok": True,
         "session": {"id": sid, "name": session["name"], "created_at": session["created_at"]},
         "latest": _public_view(latest),
         "last_ok": _public_view(last_ok),
+        "video": _public_view(video_view),
     })
+
+
+@bp.get("/api/sessions/<int:sid>/video")
+def api_video(sid: int):
+    conn = dbmod.get_conn()
+    if dbmod.get_session(conn, sid) is None:
+        abort(404)
+    view = build_video_view(dbmod.get_video_curve(conn, sid))
+    return jsonify({"ok": True, "session_id": sid, "video": _public_view(view)})
 
 
 def _public_view(view: dict | None) -> dict | None:

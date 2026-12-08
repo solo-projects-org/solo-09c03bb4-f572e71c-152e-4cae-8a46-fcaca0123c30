@@ -52,6 +52,20 @@ CREATE TABLE IF NOT EXISTS verifications (
     input_hash     TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS video_curves (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id       INTEGER NOT NULL UNIQUE REFERENCES sessions(id) ON DELETE CASCADE,
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    T                INTEGER NOT NULL,
+    video            TEXT NOT NULL,
+    status           TEXT NOT NULL CHECK (status IN ('ok','pending_recheck')),
+    first_bad_minute INTEGER,
+    feasible_in      TEXT,
+    feasible_out     TEXT,
+    reasons          TEXT NOT NULL DEFAULT '[]'
+);
+
 CREATE INDEX IF NOT EXISTS idx_readings_session ON readings(session_id, gate, minute);
 CREATE INDEX IF NOT EXISTS idx_manuals_session ON manual_counts(session_id, minute);
 CREATE INDEX IF NOT EXISTS idx_verifications_session ON verifications(session_id, id);
@@ -102,7 +116,8 @@ def list_sessions(conn: sqlite3.Connection) -> list[sqlite3.Row]:
         "  (SELECT v.peak_max FROM verifications v WHERE v.session_id=s.id "
         "     AND v.status='ok' ORDER BY v.id DESC LIMIT 1) AS peak_max, "
         "  (SELECT v.created_at FROM verifications v WHERE v.session_id=s.id "
-        "     ORDER BY v.id DESC LIMIT 1) AS last_checked_at "
+        "     ORDER BY v.id DESC LIMIT 1) AS last_checked_at, "
+        "  (SELECT vc.status FROM video_curves vc WHERE vc.session_id=s.id) AS video_status "
         "FROM sessions s ORDER BY s.id DESC"
     ))
 
@@ -240,3 +255,44 @@ def update_manual(conn: sqlite3.Connection, mid: int, minute: int, count: int) -
 
 def delete_manual(conn: sqlite3.Connection, mid: int) -> None:
     conn.execute("DELETE FROM manual_counts WHERE id=?", (mid,))
+
+
+# ---------------------------------------------------------------------------
+# 录像曲线（每场最多留存最近一份格式合格的曲线）
+# ---------------------------------------------------------------------------
+
+def get_video_curve(conn: sqlite3.Connection, sid: int) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM video_curves WHERE session_id=?", (sid,)
+    ).fetchone()
+
+
+def upsert_video_curve(conn: sqlite3.Connection, sid: int, check: Any) -> None:
+    """写入/替换该场留存的录像曲线及其核对结论（调用方负责 commit）。"""
+    ts = now_iso()
+    # 求解层用 'ok'/'conflict'，库内按任务语义存 'ok'/'pending_recheck'
+    db_status = "ok" if check.status == "ok" else "pending_recheck"
+    payload = (
+        sid,
+        ts,
+        ts,
+        check.T,
+        json.dumps(check.video),
+        db_status,
+        check.first_bad_minute,
+        json.dumps(check.feasible_in) if check.feasible_in is not None else None,
+        json.dumps(check.feasible_out) if check.feasible_out is not None else None,
+        json.dumps(check.reasons, ensure_ascii=False),
+    )
+    conn.execute(
+        "INSERT INTO video_curves("
+        "session_id, created_at, updated_at, T, video, status, first_bad_minute, "
+        "feasible_in, feasible_out, reasons) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?) "
+        "ON CONFLICT(session_id) DO UPDATE SET "
+        "updated_at=excluded.updated_at, T=excluded.T, video=excluded.video, "
+        "status=excluded.status, first_bad_minute=excluded.first_bad_minute, "
+        "feasible_in=excluded.feasible_in, feasible_out=excluded.feasible_out, "
+        "reasons=excluded.reasons",
+        payload,
+    )

@@ -1,0 +1,79 @@
+<section class="card video-card" id="video">
+  <h2>录像组逐分钟人数曲线核对</h2>
+  <p class="muted small">
+    上传两列 CSV <code>分钟号,人数</code>（可带表头）：从开场到结束每分钟一条，
+    共 {{ (v.T if v else 0) + 1 if v else 'T+1' }} 条（第 0…{{ v.T if v else 'T' }} 分钟），
+    人数为非负整数，第 0 分钟开场须为 0。系统沿用峰值核查的同一套规则，把录像人数作为
+    每分钟末在场人数的<b>精确等式</b>核对：相容则给出一组可行的逐分钟进、出闸累计读数；
+    对不上则给出“从开场逐分钟纳入后首次无解的分钟”，供录像组返查。
+    每场只留存最近一份<b>格式合格</b>的曲线；峰值仍按现场抄表与人工点数计算，不受录像影响。
+  </p>
+
+  <form method="post" action="{{ url_for('venue.upload_video', sid=session.id) }}"
+        enctype="multipart/form-data" class="video-upload-form">
+    <label class="file-drop file-drop-video">
+      <span class="file-title">录像逐分钟人数 CSV</span>
+      <input type="file" name="video_file" accept=".csv,text/csv" required>
+      <span class="file-hint">示例列：0,0 / 1,12 / 2,25 …（每分钟一条，不可缺分钟）</span>
+    </label>
+    <div class="form-actions">
+      <button type="submit" class="btn btn-primary">上传并核对录像曲线</button>
+      <span class="muted small">格式不合格的文件会被直接拒绝，不影响已留存的曲线与现场结论。</span>
+    </div>
+  </form>
+
+  {% if video %}
+  <div class="video-status">
+    {% if video.status == 'ok' %}
+      <span class="video-badge video-badge-ok">✓ 核对相容</span>
+    {% else %}
+      <span class="video-badge video-badge-pending">⚠ 待重查</span>
+    {% endif %}
+    <span class="muted small">
+      留存于 {{ video.updated_at }}（首次上传 {{ video.created_at }}）；
+      覆盖第 0…{{ video.T }} 分钟共 {{ video.video|length }} 条。
+    </span>
+  </div>
+
+  {% if video.status == 'pending_recheck' %}
+  <div class="video-conflict">
+    <p class="video-first-bad">
+      首次无解分钟：<strong>第 {{ video.first_bad_minute }} 分钟末</strong>
+      （第 0…{{ video.first_bad_minute }} 分钟前缀已无法同时满足抄表、人工点数与录像人数）
+    </p>
+    <ul class="conflict-list">
+      {% for c in video.reasons %}<li>{{ c }}</li>{% endfor %}
+    </ul>
+    <p class="muted small">
+      现场抄表或人工点数更正生效后，本曲线会按新资料自动重新判断；
+      更正被退回时继续沿用当前已生效资料的判断。
+    </p>
+  </div>
+  {% endif %}
+
+  <div class="chart-wrap">{{ video.svg_video|safe }}</div>
+
+  {% if video.status == 'ok' and video_rows %}
+  <details class="minute-details">
+    <summary>查看相容的逐分钟进 / 出闸累计读数（{{ video_rows|length }} 个分钟点）</summary>
+    <div class="table-scroll table-scroll-tall">
+      <table class="data-table minute-table">
+        <thead>
+          <tr><th>分钟末 t</th><th>录像人数 N(t)</th><th>可行进闸累计读数</th><th>可行出闸累计读数</th></tr>
+        </thead>
+        <tbody>
+          {% for r in video_rows %}
+            <tr>
+              <td class="minute-cell">{{ r.minute }}</td>
+              <td>{{ r.video }}</td>
+              <td>{{ r.in_reading }}</td>
+              <td>{{ r.out_reading }}</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </details>
+  {% endif %}
+  {% endif %}
+</section>

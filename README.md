@@ -5,6 +5,13 @@
 求出**可达的最低峰值 Pmin 与最高峰值 Pmax**，并各附一条逐分钟人数曲线（SVG，离线可用）。
 网页支持更正读数、增改删人工点数；新数据无解时给出冲突原因，且**不写入、不替换原数据与原结论**。
 
+**录像组逐分钟人数核对**：场次页可上传录像组交来的逐分钟人数 CSV（从开场到结束每分钟一条、
+非负整数）。系统沿用同一套核查规则，把每个分钟末的录像人数作为精确等式：整条曲线相容时，
+给出一组可行的逐分钟进、出闸累计读数；对不上时，依据全场抄表与人工点数定位
+“从开场逐分钟纳入录像人数后**首次无解的分钟**”，供录像组返查，并把该曲线标记为**待重查**。
+每场只留存最近一份格式合格的录像曲线；现场抄表/人工点更正生效后自动按新资料复核
+（更正被退回则继续沿用已生效资料的判断）。**峰值始终只按现场抄表与人工点数计算，不受录像影响。**
+
 ## 快速开始（Docker Compose，推荐）
 
 ```bash
@@ -25,7 +32,8 @@ http://localhost:8000
 - **最低可达峰值 110 人**（蓝色曲线，第 61–75 分钟末达到，由第 75 分钟人工点数 110 锁定）；
 - **最高可达峰值 220 人**（红色曲线，第 61 分钟末达到，来自两表错峰抄表之间的整数调度空间）；
 - 两张 SVG 逐分钟曲线（橙色菱形为人工点数，曲线与其精确重合）、合并对照表与逐分钟明细表；
-- 读数更正表单、人工点数增改删、上传新 CSV 入口。
+- 读数更正表单、人工点数增改删、上传新 CSV 入口；
+- 录像曲线核对卡片：可用随附 `sample/video_curve.csv`（121 条，与样例现场资料相容）试跑上传。
 
 停止：`docker compose down`（数据保留在命名卷中；`docker compose down -v` 可清除数据）。
 
@@ -43,7 +51,7 @@ python -m app                            # 开发服务器，http://localhost:80
 VENUE_DB=$PWD/data/venue.db python -m gunicorn --bind 0.0.0.0:8000 wsgi:app
 ```
 
-运行交付前自检（72 项端到端断言，使用临时数据库）：
+运行交付前自检（112 项端到端断言，使用临时数据库）：
 
 ```bash
 bash scripts/run_delivery_check.sh
@@ -75,6 +83,34 @@ minute,reading
 > 为什么要求两表结束分钟对齐到同一 T？若某一路在会话终点前就没有锚点，
 > 该路累计值在末尾段可任意增大，最高峰值将无有限上界；对齐结束读数保证峰值区间有限且语义明确。
 
+### 录像逐分钟人数 CSV（录像组资料）
+
+两列、UTF-8、可带表头，**从开场到结束每分钟一条**，分钟号恰为 `0..T`（不重不漏），
+人数为非负整数，第 0 分钟开场必须为 0：
+
+```csv
+minute,count
+0,0
+1,12
+2,25
+...
+120,60
+```
+
+核对规则与语义：
+
+1. **格式合格才留存**：缺分钟、重复分钟、负数、非整数、开场非 0 等直接 409 拒绝，
+   不替换该场已留存的曲线；格式合格的曲线按“最近一份”覆盖留存（每场一条）。
+2. **相容判定**：在既有抄表/人工点约束图上，为每分钟加入录像人数等式
+   `N_t = video[t]`（双向差分边），整图无负环即相容，并由 Bellman–Ford 势函数构造
+   一组逐分钟进、出闸**累计读数（计数器原值口径，整数、不递减、命中全部抄表锚点）**。
+3. **对不上定位**：前缀可行性对分钟单调，二分定位首次无解分钟
+   `k* = min { k | 第 0..k 分钟前缀无解 }`，并提取该前缀负环上的录像/抄表/人工点约束，
+   状态记为**待重查（pending_recheck）**。
+4. **更正联动**：抄表或人工点更正生效（候选有解并落库）的同一事务内，
+   自动按新资料重判留存曲线；更正被退回（候选无解、整事务回滚）时判断保持不变。
+5. **峰值不受录像影响**：Pmin/Pmax 仍只由现场抄表与人工点数求解，录像仅做相容性核对。
+
 ### 样例数据
 
 | 闸机 | 抄表分钟 → 原始累计读数 |
@@ -94,6 +130,9 @@ minute,reading
   每次变更同样“先求解、后提交”。
 - **上传新会话**：两个 CSV 一起上传；解析或求解失败时不创建会话，当前会话与结论不受影响；
   成功则创建新会话并立即给出峰值与曲线（新会话初始无人工点，可在页面补录）。
+- **录像曲线核对**：场次页中部卡片上传逐分钟人数 CSV；相容时展示绿色徽章、录像曲线 SVG 与
+  逐分钟可行进/出闸累计读数明细表；对不上时展示琥珀色“待重查”徽章、首次无解分钟与冲突链。
+  现场资料更正生效后卡片状态自动刷新。
 - 页面顶部可在多个会话间切换；底部 `<details>` 提供逐分钟对照表。
 
 ## JSON API（便于脚本/值班系统对接）
@@ -101,12 +140,14 @@ minute,reading
 | 方法与路径 | 说明 |
 |---|---|
 | `GET /healthz` | 健康检查 |
-| `GET /api/sessions/<id>/result` | 最近一次与最近一次成功核查的完整结果（峰值、两条曲线、峰值分钟） |
-| `POST /sessions/<id>/verify?format=json` | 重新核查，返回 `{ok, result}` |
-| `POST /sessions/<id>/readings?format=json` | 更正读数，body：`{"in":{"60":1265},"out":{...}}`（可只传改动分钟） |
-| `POST /sessions/<id>/manuals?format=json` | 新增/按分钟改点：`{"minute":60,"count":80}` |
+| `GET /api/sessions/<id>/result` | 最近一次与最近一次成功核查的完整结果（峰值、两条曲线、峰值分钟），并内嵌 `video` 录像核对视图 |
+| `GET /api/sessions/<id>/video` | 留存录像曲线及其核对结论（状态、首解分钟、可行累计读数、原因） |
+| `POST /sessions/<id>/verify?format=json` | 重新核查，返回 `{ok, result}`；同时复核留存录像曲线 |
+| `POST /sessions/<id>/readings?format=json` | 更正读数，body：`{"in":{"60":1265},"out":{...}}`（可只传改动分钟）；生效后自动复核录像 |
+| `POST /sessions/<id>/manuals?format=json` | 新增/按分钟改点：`{"minute":60,"count":80}`；生效后自动复核录像 |
 | `POST /manuals/<mid>/update?format=json` | 更正某条人工点：`{"minute":60,"count":80}` |
 | `POST /manuals/<mid>/delete?format=json` | 删除人工点 |
+| `POST /sessions/<id>/video?format=json`（multipart） | 上传 `video_file` 录像逐分钟人数 CSV；格式/语义不合格返回 409 且不替换留存曲线 |
 | `POST /upload?format=json`（multipart） | 上传 `in_file`/`out_file`，成功 201 |
 
 冲突时修改类接口返回 **HTTP 409** 与 `{"ok":false,"conflicts":["…中文原因…"]}`。
@@ -137,23 +178,24 @@ minute,reading
 | `GUNICORN_WORKERS` | `2` | Gunicorn worker 数 |
 
 数据库表：`sessions`（一场数据）、`readings`（session+gate+minute 唯一）、
-`manual_counts`（session+minute 唯一）、`verifications`（每次核查的峰值与曲线 JSON 快照/冲突记录）。
+`manual_counts`（session+minute 唯一）、`verifications`（每次核查的峰值与曲线 JSON 快照/冲突记录）、
+`video_curves`（每场一份留存录像曲线：状态 `ok`/`pending_recheck`、首解分钟、可行累计读数 JSON）。
 
 ## 目录结构
 
 ```
 app/
   __init__.py      # Flask 应用工厂
-  routes.py        # 页面/上传/更正/人工点/API
-  solver.py        # 差分约束求解、极值与见证曲线、冲突诊断
-  csvio.py         # CSV 解析（整数、表头/BOM 兼容）
-  db.py            # SQLite schema 与读写
+  routes.py        # 页面/上传/更正/人工点/录像曲线/API
+  solver.py        # 差分约束求解、极值与见证曲线、冲突诊断、录像核对与首解分钟
+  csvio.py         # CSV 解析（整数、表头/BOM 兼容；含录像曲线解析）
+  db.py            # SQLite schema 与读写（含 video_curves 表）
   charts.py        # 自包含 SVG 曲线图
   seed.py          # 样例播种（幂等）
-  templates/       # base / session / welcome / 404 / upload_card
+  templates/       # base / session / welcome / 404 / upload_card / video_card
   static/app.css
-sample/            # 随附样例 CSV（进/出读数 + 人工点数）
-tests/delivery_check.py  # 72 项端到端交付核查
+sample/            # 随附样例 CSV（进/出读数 + 人工点数 + 相容录像曲线 video_curve.csv）
+tests/delivery_check.py  # 112 项端到端交付核查
 scripts/run_delivery_check.sh
 Dockerfile  docker-compose.yml  entrypoint.sh  requirements.txt  wsgi.py
 DELIVERY.md        # 交付说明：实现内容 / 实测结果 / 未完成项

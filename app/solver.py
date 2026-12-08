@@ -89,6 +89,36 @@ class SolveResult:
         }
 
 
+@dataclass
+class VideoCheckResult:
+    """录像逐分钟人数曲线与现场资料（抄表 + 人工点数）的核对结论。
+
+    status='ok'：整条曲线相容，feasible_in/feasible_out 给出一组可行的
+    逐分钟进、出闸**累计读数**（计数器原值口径，含开场基线，整数）。
+    status='conflict'：首次无解分钟为 first_bad_minute（从开场逐分钟纳入
+    录像人数后第一个使约束无解的分钟），供录像组返查。
+    """
+
+    status: str
+    T: int
+    video: list[int]
+    first_bad_minute: int | None
+    feasible_in: list[int] | None
+    feasible_out: list[int] | None
+    reasons: list[str]
+
+    def to_dict(self) -> dict:
+        return {
+            "status": self.status,
+            "T": self.T,
+            "video": list(self.video),
+            "first_bad_minute": self.first_bad_minute,
+            "feasible_in": list(self.feasible_in) if self.feasible_in is not None else None,
+            "feasible_out": list(self.feasible_out) if self.feasible_out is not None else None,
+            "reasons": list(self.reasons),
+        }
+
+
 # ---------------------------------------------------------------------------
 # 输入校验
 # ---------------------------------------------------------------------------
@@ -527,4 +557,197 @@ def solve(
         peak_min_minutes=peak_min_minutes,
         peak_max_minutes=peak_max_minutes,
         upper_bounds=bounds,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 录像逐分钟人数曲线核对
+# ---------------------------------------------------------------------------
+
+def validate_video_curve(points: Sequence[ManualPoint], T: int) -> list[int]:
+    """把录像 CSV 解析结果校验为第 0..T 分钟每分钟一条的非负整数人数曲线。
+
+    要求：恰好 T+1 个点、分钟号恰为 0..T（不重不漏、从开场到结束每分钟一条）、
+    人数均为非负整数、第 0 分钟（开场空馆）人数为 0。
+    不符合即属“格式不合格”，抛 ConflictError（CSV 词法/列错误在 csvio 层先拦）。
+    """
+    reasons: list[str] = []
+    if not points:
+        raise ConflictError(["录像曲线 CSV 没有可解析的数据行（需要「分钟号,人数」）"])
+    by_minute: dict[int, int] = {}
+    for p in points:
+        if not isinstance(p.minute, int) or isinstance(p.minute, bool):
+            reasons.append(f"录像曲线存在非整数分钟号：{p.minute!r}")
+            continue
+        if not isinstance(p.count, int) or isinstance(p.count, bool):
+            reasons.append(f"录像曲线第 {p.minute} 分钟人数不是整数：{p.count!r}")
+            continue
+        if p.minute < 0 or p.minute > T:
+            reasons.append(f"录像曲线第 {p.minute} 分钟超出本场 0..{T} 分钟范围")
+        if p.count < 0:
+            reasons.append(f"录像曲线第 {p.minute} 分钟人数为负数：{p.count}")
+        if p.minute in by_minute:
+            reasons.append(f"录像曲线第 {p.minute} 分钟存在重复行")
+        by_minute[p.minute] = p.count
+
+    if not reasons:
+        expected = set(range(T + 1))
+        actual = set(by_minute)
+        if actual != expected:
+            missing = sorted(expected - actual)
+            extra = sorted(actual - expected)
+            detail = []
+            if missing:
+                detail.append("缺分钟 " + ", ".join(map(str, missing[:10]))
+                              + (" …" if len(missing) > 10 else ""))
+            if extra:
+                detail.append("多出分钟 " + ", ".join(map(str, extra[:10]))
+                              + (" …" if len(extra) > 10 else ""))
+            reasons.append(
+                f"录像曲线必须从开场到结束每分钟一条（第 0..{T} 分钟共 {T + 1} 条），"
+                f"实际 {len(by_minute)} 条；" + "；".join(detail)
+            )
+        elif by_minute.get(0) != 0:
+            reasons.append(
+                f"录像曲线第 0 分钟（开场空馆）人数应为 0，实际为 {by_minute[0]}"
+            )
+    if reasons:
+        raise ConflictError(reasons)
+    return [by_minute[t] for t in range(T + 1)]
+
+
+def _video_edges(g: "ConstraintGraph", video: Sequence[int], upto: int):
+    """录像人数等式边 N_t = video[t]（0 <= t <= upto）：A_t - B_t = n。"""
+    edges = []
+    for t in range(upto + 1):
+        n = int(video[t])
+        edges.append((g.B(t), g.A(t), n,
+                      f"录像人数：第 {t} 分钟末在场 {n} 人（上界）"))
+        edges.append((g.A(t), g.B(t), -n,
+                      f"录像人数：第 {t} 分钟末在场 {n} 人（下界）"))
+    return edges
+
+
+def _prefix_graph(
+    T: int,
+    in_rows: Sequence[Reading],
+    out_rows: Sequence[Reading],
+    man_rows: Sequence[ManualPoint],
+    upto: int,
+):
+    """只含第 0..upto 分钟抄表/人工点/录像约束的前缀约束图。
+
+    抄表/人工点分钟大于 upto 的锚点不纳入；单调性与非负边也只建到 upto。
+    """
+    g = ConstraintGraph(upto)
+    g.build(
+        [r for r in in_rows if r.minute <= upto],
+        [r for r in out_rows if r.minute <= upto],
+        [m for m in man_rows if m.minute <= upto],
+    )
+    return g
+
+
+def _feasible_readings_from_potentials(
+    g: "ConstraintGraph",
+    pot: Sequence[int],
+    video: Sequence[int],
+    in_rows: Sequence[Reading],
+    out_rows: Sequence[Reading],
+) -> tuple[list[int], list[int]]:
+    """由满足全部边不等式的势函数构造一组逐分钟累计读数（计数器原值口径）。
+
+    含录像等式边时取到的势函数令 A_t - B_t 恰为录像人数；
+    A/B 各自的相邻势函数不递减（单调边保证），且在抄表分钟与原始读数精确一致。
+    """
+    in_base = sorted(in_rows, key=lambda r: r.minute)[0].value
+    out_base = sorted(out_rows, key=lambda r: r.minute)[0].value
+    rel_in = [int(pot[g.A(t)] - pot[g.Z]) for t in range(g.T + 1)]
+    rel_out = [int(pot[g.B(t)] - pot[g.Z]) for t in range(g.T + 1)]
+    abs_in = [in_base + x for x in rel_in]
+    abs_out = [out_base + x for x in rel_out]
+
+    # 交付自检：非负、非递减、开场为基线、录像精确命中、抄表定点精确一致
+    assert abs_in[0] == in_base and abs_out[0] == out_base
+    assert all(v >= 0 for v in abs_in) and all(v >= 0 for v in abs_out)
+    assert all(abs_in[t] >= abs_in[t - 1] for t in range(1, g.T + 1))
+    assert all(abs_out[t] >= abs_out[t - 1] for t in range(1, g.T + 1))
+    for t in range(g.T + 1):
+        assert abs_in[t] - abs_out[t] - (in_base - out_base) == video[t]
+    for r in in_rows:
+        assert abs_in[r.minute] == r.value, f"进闸第{r.minute}分钟读数与见证不符"
+    for r in out_rows:
+        assert abs_out[r.minute] == r.value, f"出闸第{r.minute}分钟读数与见证不符"
+    return abs_in, abs_out
+
+
+def check_video_curve(
+    in_rows: Sequence[Reading],
+    out_rows: Sequence[Reading],
+    man_rows: Sequence[ManualPoint],
+    video_points: Sequence[ManualPoint],
+    max_minute: int = MAX_MINUTE,
+) -> VideoCheckResult:
+    """核对录像逐分钟人数曲线与现场资料（全场抄表 + 人工点数）。
+
+    沿用既有核查规则（整数、两路累计不递减、每分钟末非负、人工点精确相等），
+    再为每个分钟加入录像人数等式 N_t = video[t]：
+
+    * 整条曲线相容 -> 返回一组可行的逐分钟进、出闸累计读数；
+    * 对不上 -> 二分定位“从开场逐分钟纳入录像人数后首次无解”的分钟
+      （前缀可行性对分钟单调：k 可行则更短前缀必可行），并给出该前缀的
+      负环诊断，供录像组返查。
+    """
+    T = validate_dataset(list(in_rows), list(out_rows), list(man_rows), max_minute)
+    video = validate_video_curve(list(video_points), T)
+
+    g_full = _prefix_graph(T, in_rows, out_rows, man_rows, T)
+    video_edges = _video_edges(g_full, video, T)
+    all_edges = g_full.edges + video_edges
+    feasible, pot = bellman_ford(g_full.n, all_edges)
+
+    if feasible:
+        abs_in, abs_out = _feasible_readings_from_potentials(
+            g_full, pot, video, in_rows, out_rows
+        )
+        return VideoCheckResult(
+            status="ok",
+            T=T,
+            video=video,
+            first_bad_minute=None,
+            feasible_in=abs_in,
+            feasible_out=abs_out,
+            reasons=[],
+        )
+
+    # 首次无解分钟：二分最小的 k，使第 0..k 分钟前缀（含录像等式）无解。
+    lo, hi = 0, T
+    while lo < hi:
+        mid = (lo + hi) // 2
+        gk = _prefix_graph(T, in_rows, out_rows, man_rows, mid)
+        ek = gk.edges + _video_edges(gk, video, mid)
+        ok, _ = bellman_ford(gk.n, ek)
+        if ok:
+            lo = mid + 1
+        else:
+            hi = mid
+    first_bad = lo
+
+    gk = _prefix_graph(T, in_rows, out_rows, man_rows, first_bad)
+    ek = gk.edges + _video_edges(gk, video, first_bad)
+    cycle = extract_negative_cycle_reasons(gk.n, ek)
+    reasons = [
+        f"录像曲线与现场资料对不上：从开场逐分钟纳入录像人数后，"
+        f"首次无解的是第 {first_bad} 分钟末（第 0..{first_bad} 分钟前缀已无法同时"
+        f"满足抄表、人工点数与录像人数）。请录像组优先返查该分钟前后的记录。",
+        *[f"· {c}" for c in cycle[:8]],
+    ]
+    return VideoCheckResult(
+        status="conflict",
+        T=T,
+        video=video,
+        first_bad_minute=first_bad,
+        feasible_in=None,
+        feasible_out=None,
+        reasons=reasons,
     )
